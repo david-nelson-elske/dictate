@@ -1,0 +1,29 @@
+#!/bin/bash
+PID_FILE="/tmp/dictation.pid"
+
+if [ -f "$PID_FILE" ]; then
+    # Stop recording
+    kill $(cat "$PID_FILE") 2>/dev/null
+    rm -f "$PID_FILE"
+    
+    notify-send "⏳ Transcribing..."
+    
+    # Transcribe
+    TEXT=$(source ~/whisper-env/bin/activate && python3 << 'PYTHON'
+from faster_whisper import WhisperModel
+model = WhisperModel("tiny", device="cpu", compute_type="int8")
+segments, _ = model.transcribe("/tmp/dictation.wav", beam_size=5)
+print(" ".join([seg.text.strip() for seg in segments]))
+PYTHON
+)
+    
+    sleep 0.2
+    ydotool type -- "$TEXT"
+    notify-send "✅ Done"
+    rm -f /tmp/dictation.wav
+else
+    # Start recording
+    notify-send "🎤 Recording..."
+    parecord --channels=1 --rate=16000 --format=s16le /tmp/dictation.wav &
+    echo $! > "$PID_FILE"
+fi

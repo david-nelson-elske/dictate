@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# dictate — toggle-style voice dictation via OpenAI Whisper API
+# Usage: bind to a global hotkey (e.g. Super+D)
+#   First press  → starts recording
+#   Second press → stops recording, transcribes, types into active window
+#
+# Requires: sox, curl, jq, xdotool
+# Set OPENAI_API_KEY in ~/.config/dictate/env
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dictate"
+ENV_FILE="$CONFIG_DIR/env"
+LOCKFILE="/tmp/dictate.lock"
+WAVFILE="/tmp/dictate-audio.wav"
+PADDED="/tmp/dictate-audio-padded.wav"
+
+# Load API key from config or environment
+if [[ -f "$ENV_FILE" ]]; then
+    source "$ENV_FILE"
+fi
+
+# --- TOGGLE OFF: stop recording and transcribe ---
+if [[ -f "$LOCKFILE" ]]; then
+    REC_PID=$(cat "$LOCKFILE")
+    rm -f "$LOCKFILE"
+
+    # Send SIGINT so sox finalizes the WAV header properly
+    kill -INT "$REC_PID" 2>/dev/null || true
+    # Wait for it to actually finish writing (up to 3s)
+    for i in $(seq 1 60); do
+        kill -0 "$REC_PID" 2>/dev/null || break
+        sleep 0.05
+    done
+    # If still alive, wait explicitly
+    wait "$REC_PID" 2>/dev/null || true
+
+    if [[ ! -s "$WAVFILE" ]]; then
+        notify-send "Dictate" "No audio captured" --urgency=normal
+        rm -f "$WAVFILE"
+        exit 0
+    fi
+
+    # Verify it's a valid audio file
+    DURATION=$(soxi -D "$WAVFILE" 2>/dev/null || echo "0")
+    if (( $(echo "$DURATION < 0.2" | bc -l) )); then
+        notify-send "Dictate" "Recording too short (${DURATION}s)" --urgency=normal
+        rm -f "$WAVFILE"
+        exit 0
+    fi
+
+    notify-send "Dictate" "Transcribing ${DURATION}s of audio..." --urgency=low
+
+    RESPONSE=$(curl -s -w "\n%{http_code}" https://api.openai.com/v1/audio/transcriptions \
+        -H "Authorization: Bearer $OPENAI_API_KEY" \
+        -F model=gpt-4o-transcribe \
+        -F file=@"$WAVFILE" \
+        -F language=en)
+
+    rm -f "$WAVFILE"
+
+    HTTP_CODE=$(echo "$RESPONSE" | tail -1)
+    BODY=$(echo "$RESPONSE" | sed '$d')
+
+    if [[ "$HTTP_CODE" != "200" ]]; then
+        notify-send "Dictate" "API error ($HTTP_CODE): $(echo "$BODY" | jq -r '.error.message // .error // "unknown"')" --urgency=critical
+        exit 1
+    fi
+
+    TEXT=$(echo "$BODY" | jq -r '.text // empty')
+
+    if [[ -z "$TEXT" ]]; then
+        notify-send "Dictate" "No speech detected" --urgency=normal
+        exit 0
+    fi
+
+    xdotool type --clearmodifiers --delay 12 -- "$TEXT"
+    notify-send "Dictate" "Typed ${#TEXT} chars" --urgency=low
+    exit 0
+fi
+
+# --- TOGGLE ON: start recording ---
+if [[ -z "${OPENAI_API_KEY:-}" ]]; then
+    notify-send "Dictate" "No OPENAI_API_KEY set. Add it to $ENV_FILE" --urgency=critical
+    exit 1
+fi
+
+rm -f "$WAVFILE" "$PADDED"
+notify-send "Dictate" "Recording... press hotkey again to stop" --urgency=low
+
+# Record until killed — no silence detection, you control the stop
+PULSE_LATENCY_MSEC=30 rec -q -r 16000 -c 1 --buffer 1024 "$WAVFILE" &
+REC_PID=$!
+echo "$REC_PID" > "$LOCKFILE"
